@@ -18,6 +18,33 @@ ConfigMap instead of Kuadrant AuthPolicy/RateLimitPolicy CRs.
 release is **v0.6.0** (2026-11-06, marked pre-release; API explicitly unstable
 between minor versions). This ADR targets v0.6.0 capabilities.
 
+## Upstream update — 2026-12-05 (PPE v0.7.0 and v0.8.0)
+
+Two releases landed since this ADR was written: **v0.7.0** (2026-11-20) and
+**v0.8.0** (2026-12-04). The gap analysis below is kept as written for the
+v0.6.0 baseline; this section records what changed. The POC policy now also
+carries the model-keyed limiter (commit `bf246fc`).
+
+| Item (ADR reference) | v0.6.0 status | Status after v0.8.0 |
+| --- | --- | --- |
+| MAJOR GAP 1 — TokenReview identity | missing | **SHIPPED** ([#361](https://github.com/praxis-proxy/policy/pull/361)): TokenReview identity resolution plus a `kubernetes-sar` SubjectAccessReview PDP ([#389](https://github.com/praxis-proxy/policy/pull/389), closes [#214](https://github.com/praxis-proxy/policy/issues/214)), rotating reviewer tokens, fail-closed on expression errors. Not yet wired in the POC (needs the separate TokenReview-only RBAC the gap describes). |
+| MAJOR GAP 2 — header matching for per-model limits | missing, no issue | Still missing for `http:` routes ([#352](https://github.com/praxis-proxy/policy/issues/352) filed by us). **Fallback now first-class:** `ratelimit.llm_input` ([#405](https://github.com/praxis-proxy/policy/pull/405)) keys Limitador counters on `llm.model.id` on `llm:` routes — per-model *request* limits no longer need header matching. Per-model *token* budgets still need the quota plugin (gap 4 of the ledger below). |
+| MAJOR GAP 3 — shared rate-limit counters | missing | Unchanged: [#127](https://github.com/praxis-proxy/policy/issues/127) / [#203](https://github.com/praxis-proxy/policy/issues/203) / [#143](https://github.com/praxis-proxy/policy/issues/143) open, graduation tracked in [#308](https://github.com/praxis-proxy/policy/issues/308). v0.7.0 bumped the embedded Limitador to 0.14.1. |
+| MAJOR GAP 4 — audience optionality | unverified | **Verified:** `skip_audience_validation: true` exists in `identity/jwt` today; empty `audiences` without the flag is refused at load (fail-closed), never silently permissive. No upstream feature needed — the `authpolicy-transpiler` can set the flag for Authorino policies that omit `audiences`. v0.8.0 additionally adds OIDC Discovery for `identity/jwt` ([#391](https://github.com/praxis-proxy/policy/pull/391), closes [#290](https://github.com/praxis-proxy/policy/issues/290)). |
+| Gap 6 / ledger 2 — external metadata PIP (maas-api as live data source) | foundation only | **SHIPPED:** `metadata/http` ([#385](https://github.com/praxis-proxy/policy/pull/385), [#387](https://github.com/praxis-proxy/policy/pull/387)) plus APL `fetch(name)` (v0.7.0, [#287](https://github.com/praxis-proxy/policy/pull/287)) — bounded JSON facts over GET/POST with caches partitioned by principal/tenant/credential. Demonstrated upstream in [praxis-proxy/demos#41](https://github.com/praxis-proxy/demos/pull/41) (account-standing demo). Entitlement checks keyed on maas-api data are now expressible; wiring into the POC policy is the next step. |
+| Authorino opaque-token introspection | missing | **SHIPPED:** `oauth/introspection` (RFC 7662) plus `revocation.check` and scoped `revocation:` lists ([#354](https://github.com/praxis-proxy/policy/pull/354)). Fills the OAuth2-introspection row of the identity capability matrix; revocation was absent from both stacks before. |
+| Ledger 9 — reload | secrets changes forced restart | **PARTIALLY FIXED:** secret declarations now hot-reload ([#291](https://github.com/praxis-proxy/policy/pull/291)); policy reload lifecycle still has open bugs ([#303](https://github.com/praxis-proxy/policy/issues/303) — we filed the Kubernetes host-pattern comment on it). ConfigMap-watch + `load_config` remains the intended host pattern, still undocumented. |
+| Identity breadth | JWT, API key | v0.8.0 adds `identity/basic` (RFC 7617, [#340](https://github.com/praxis-proxy/policy/pull/340)) and HTTP-delegated Basic verification ([#399](https://github.com/praxis-proxy/policy/pull/399)). Not needed by MaaS surfaces. |
+
+Also new in v0.8.0: resource/prompt payload projection and write-back ([#305]
+(https://github.com/praxis-proxy/policy/pull/305)), model-keyed quota hooks,
+invocation-deadline propagation, plugin-facing secret reads with
+`read_secret:<name>` grants ([#384](https://github.com/praxis-proxy/policy/pull/384)),
+and a docs reorg (Getting started / Guides / Concepts / APL / Reference).
+Note: no `praxis` (praxis-proxy/praxis) release consumes PPE 0.8.0 yet — main
+still pins `ppe = 0.7.0` — so the extproc fork must bump the `praxis-policy`
+crate directly.
+
 ## Context — what we run today
 
 Gateway mode (current, "Praxis for 3.6" stage per
