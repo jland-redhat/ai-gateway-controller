@@ -41,17 +41,22 @@ import (
 // POC carve-outs (deliberate, documented in the ADR):
 //   - identity is API-key only, resolved against maas-api's
 //     /internal/v1/api-keys/validate contract over the host transport;
-//   - rate limiting is the in-process ratelimit/limitador plugin keyed on the
-//     subscription, so counters are per-replica (single-replica gateways only);
+//   - rate limiting is the in-process ratelimit/limitador plugin, so counters
+//     are per-replica (single-replica gateways only). PPE v0.8.0's
+//     ratelimit.llm_input hook keys a second limiter on llm.model.id — the
+//     per-model request-rate fallback from ADR MAJOR GAP 2;
 //   - /maas-api paths are allowed through unauthenticated: maas-api keeps
 //     validating OpenShift tokens itself (API-key minting is unchanged);
-//   - no TokenReview, no OIDC, no per-model TRLP.
+//   - no TokenReview, no OIDC, no per-model *token* budgets (quota plugin).
+//     TokenReview and metadata/http both shipped upstream in PPE v0.8.0
+//     (praxis-proxy/policy#361, #385) but are not wired in this POC.
 //
 // Image requirements (the stock odh-praxis-extproc FIPS image will NOT work):
 // the policy filter needs the `policy-engine` cargo feature (excluded from
-// FIPS builds), praxis 0.8.0 / praxis-ai v0.11.0 or newer (PPE 0.6.0:
-// `rate_limits` + maas-api http directory), `policy-experimental-ratelimit`
-// for ratelimit/limitador, and `panic = "unwind"` in the release profile
+// FIPS builds), praxis 0.8.0 / praxis-ai v0.11.0 or newer with praxis-policy
+// v0.8.0 (`rate_limits`, the maas-api http directory, and the
+// ratelimit.llm_input hook), `policy-experimental-ratelimit` for
+// ratelimit/limitador, and `panic = "unwind"` in the release profile
 // (PPE refuses to load Limitador under panic=abort). See the
 // early-praxis-policy-engine-ppe branch of praxis-extproc.
 
@@ -481,6 +486,24 @@ func ppePolicyDocument(maasAPIURL, tenantID string) string {
 	b.WriteString("          id: userId\n")
 	b.WriteString("          teams: groups\n")
 	b.WriteString("\n")
+	b.WriteString("  - name: model-limits\n")
+	b.WriteString("    kind: ratelimit/limitador\n")
+	b.WriteString("    hooks: [ratelimit.llm_input]\n")
+	b.WriteString("    capabilities: [read_subject]\n")
+	b.WriteString("    config:\n")
+	b.WriteString("      namespace: maas-model\n")
+	b.WriteString("      bindings:\n")
+	// PPE v0.8.0 (praxis-proxy/policy#405): the LLM-input hook exposes
+	// llm.model.id after cmf.llm_input allows, so per-model counters no
+	// longer need header matching on http: routes (ADR MAJOR GAP 2's
+	// documented fallback, now first-class).
+	b.WriteString("        model: llm.model.id\n")
+	b.WriteString("        subject_id: subject.id\n")
+	b.WriteString("      limits:\n")
+	b.WriteString("        - max: 4\n")
+	b.WriteString("          seconds: 60\n")
+	b.WriteString("          variables: [subject_id, model]\n")
+	b.WriteString("\n")
 	b.WriteString("  - name: per-subscription-limits\n")
 	b.WriteString("    kind: ratelimit/limitador\n")
 	b.WriteString("    hooks: [ratelimit.post_identity]\n")
@@ -518,6 +541,13 @@ func ppePolicyDocument(maasAPIURL, tenantID string) string {
 	b.WriteString("        - \"allow\"\n")
 	b.WriteString("  - http:\n")
 	b.WriteString("      path_prefix: /\n")
+	b.WriteString("    authorization:\n")
+	b.WriteString("      pre_invocation:\n")
+	b.WriteString("        - \"require(authenticated)\"\n")
+	// LLM routes carry the model-keyed limiter. ratelimit.llm_input is only
+	// valid on llm: routes or under global (upstream rate-limiting guide).
+	b.WriteString("  - llm: \"*\"\n")
+	b.WriteString("    rate_limits: [model-limits]\n")
 	b.WriteString("    authorization:\n")
 	b.WriteString("      pre_invocation:\n")
 	b.WriteString("        - \"require(authenticated)\"\n")

@@ -75,6 +75,9 @@ func TestConfigureExtProcPolicyEngine(t *testing.T) {
 		"kind: http",
 		"/internal/v1/api-keys/validate",
 		"kind: ratelimit/limitador",
+		"hooks: [ratelimit.llm_input]",
+		"model: llm.model.id",
+		"- llm: \"*\"",
 		"path_prefix: /maas-api",
 		"require(authenticated)",
 	} {
