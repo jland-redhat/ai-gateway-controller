@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -486,24 +487,14 @@ func ppePolicyDocument(maasAPIURL, tenantID string) string {
 	b.WriteString("          id: userId\n")
 	b.WriteString("          teams: groups\n")
 	b.WriteString("\n")
-	b.WriteString("  - name: model-limits\n")
-	b.WriteString("    kind: ratelimit/limitador\n")
-	b.WriteString("    hooks: [ratelimit.llm_input]\n")
-	b.WriteString("    capabilities: [read_subject]\n")
-	b.WriteString("    config:\n")
-	b.WriteString("      namespace: maas-model\n")
-	b.WriteString("      bindings:\n")
-	// PPE v0.8.0 (praxis-proxy/policy#405): the LLM-input hook exposes
-	// llm.model.id after cmf.llm_input allows, so per-model counters no
-	// longer need header matching on http: routes (ADR MAJOR GAP 2's
-	// documented fallback, now first-class).
-	b.WriteString("        model: llm.model.id\n")
-	b.WriteString("        subject_id: subject.id\n")
-	b.WriteString("      limits:\n")
-	b.WriteString("        - max: 4\n")
-	b.WriteString("          seconds: 60\n")
-	b.WriteString("          variables: [subject_id, model]\n")
-	b.WriteString("\n")
+	// PPE v0.8.0 (praxis-proxy/policy#405) ships the ratelimit.llm_input hook,
+	// but the praxis policy filter does not expose it to extproc hosts until
+	// praxis-proxy/praxis#1729 merges and a praxis release carries PPE 0.8.0
+	// (tags pin ppe 0.6.0). Rendering it onto an older engine fails config
+	// load for the whole tenant, so it is opt-in via PPE_RENDER_MODEL_LIMITS.
+	if os.Getenv("PPE_RENDER_MODEL_LIMITS") != "" {
+		renderPPEModelLimits(&b)
+	}
 	b.WriteString("  - name: per-subscription-limits\n")
 	b.WriteString("    kind: ratelimit/limitador\n")
 	b.WriteString("    hooks: [ratelimit.post_identity]\n")
@@ -544,14 +535,40 @@ func ppePolicyDocument(maasAPIURL, tenantID string) string {
 	b.WriteString("    authorization:\n")
 	b.WriteString("      pre_invocation:\n")
 	b.WriteString("        - \"require(authenticated)\"\n")
-	// LLM routes carry the model-keyed limiter. ratelimit.llm_input is only
-	// valid on llm: routes or under global (upstream rate-limiting guide).
-	b.WriteString("  - llm: \"*\"\n")
-	b.WriteString("    rate_limits: [model-limits]\n")
-	b.WriteString("    authorization:\n")
-	b.WriteString("      pre_invocation:\n")
-	b.WriteString("        - \"require(authenticated)\"\n")
+	// LLM routes carry the model-keyed limiter when enabled (see
+	// renderPPEModelLimits). ratelimit.llm_input is only valid on llm:
+	// routes or under global (upstream rate-limiting guide).
+	if os.Getenv("PPE_RENDER_MODEL_LIMITS") != "" {
+		b.WriteString("  - llm: \"*\"\n")
+		b.WriteString("    rate_limits: [model-limits]\n")
+		b.WriteString("    authorization:\n")
+		b.WriteString("      pre_invocation:\n")
+		b.WriteString("        - \"require(authenticated)\"\n")
+	}
 	return b.String()
+}
+
+// renderPPEModelLimits writes the model-keyed ratelimit.llm_input plugin.
+// PPE v0.8.0 (praxis-proxy/policy#405) exposes llm.model.id at the
+// ratelimit.llm_input hook, so per-model request-rate counters no longer
+// need header matching on http: routes (ADR MAJOR GAP 2's documented
+// fallback). Opt-in: see the PPE_RENDER_MODEL_LIMITS note in
+// ppePolicyDocument.
+func renderPPEModelLimits(b *strings.Builder) {
+	b.WriteString("  - name: model-limits\n")
+	b.WriteString("    kind: ratelimit/limitador\n")
+	b.WriteString("    hooks: [ratelimit.llm_input]\n")
+	b.WriteString("    capabilities: [read_subject]\n")
+	b.WriteString("    config:\n")
+	b.WriteString("      namespace: maas-model\n")
+	b.WriteString("      bindings:\n")
+	b.WriteString("        model: llm.model.id\n")
+	b.WriteString("        subject_id: subject.id\n")
+	b.WriteString("      limits:\n")
+	b.WriteString("        - max: 4\n")
+	b.WriteString("          seconds: 60\n")
+	b.WriteString("          variables: [subject_id, model]\n")
+	b.WriteString("\n")
 }
 
 // mountServiceCA gives the merged-chain Deployment the cluster service CA

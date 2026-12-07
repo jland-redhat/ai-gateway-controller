@@ -75,14 +75,31 @@ func TestConfigureExtProcPolicyEngine(t *testing.T) {
 		"kind: http",
 		"/internal/v1/api-keys/validate",
 		"kind: ratelimit/limitador",
-		"hooks: [ratelimit.llm_input]",
-		"model: llm.model.id",
-		"- llm: \"*\"",
 		"path_prefix: /maas-api",
 		"require(authenticated)",
 	} {
 		if !strings.Contains(policy, want) {
 			t.Errorf("policy document missing %q", want)
+		}
+	}
+	// The model-keyed limiter is opt-in: no consumable praxis build exposes
+	// ratelimit.llm_input to extproc hosts until praxis-proxy/praxis#1729
+	// merges, and rendering it onto an older engine fails config load.
+	for _, unwanted := range []string{"ratelimit.llm_input", "model-limits", "- llm:"} {
+		if strings.Contains(policy, unwanted) {
+			t.Errorf("policy document must not contain %q without PPE_RENDER_MODEL_LIMITS", unwanted)
+		}
+	}
+	t.Setenv("PPE_RENDER_MODEL_LIMITS", "1")
+	policy = ppePolicyDocument("http://maas-api.infra.svc.cluster.local:8080/internal/v1/api-keys/validate", "t1")
+	for _, want := range []string{
+		"hooks: [ratelimit.llm_input]",
+		"model: llm.model.id",
+		"- llm: \"*\"",
+		"rate_limits: [model-limits]",
+	} {
+		if !strings.Contains(policy, want) {
+			t.Errorf("model-limits policy missing %q", want)
 		}
 	}
 	// Idempotent: a second pass must not duplicate the filter.
