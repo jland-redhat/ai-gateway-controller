@@ -545,8 +545,8 @@ func TestUnreadyProviderCredentialSkipsOnlyInheritingReferences(t *testing.T) {
 	if got := getModel(t, r, overriding); got.Status.Phase != resolver.PhaseReady {
 		t.Fatalf("overriding model status = %q/%q %q, want Ready", got.Status.Phase, readyReason(got), readyMessage(got))
 	}
-	if got := getModel(t, r, inheriting); readyReason(got) != reasonProviderNotReady || !strings.Contains(readyMessage(got), "shared/openai is not ready") {
-		t.Fatalf("inheriting model status = %q %q, want ProviderNotReady", readyReason(got), readyMessage(got))
+	if got := getModel(t, r, inheriting); readyReason(got) != reasonProviderCredentialNotReady || !strings.Contains(readyMessage(got), "shared/openai is not ready") {
+		t.Fatalf("inheriting model status = %q %q, want ProviderCredentialNotReady", readyReason(got), readyMessage(got))
 	}
 	candidates := overlayEnvelope(t, r, "tenant-b").Overlay.Candidates
 	if len(candidates) != 1 || candidates[0].StableID != "tenant-b/override/shared/openai" ||

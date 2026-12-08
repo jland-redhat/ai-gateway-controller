@@ -2028,7 +2028,8 @@ func TestReconcileRecoversProviderAfterSecretDeletionAndRestoration(t *testing.T
 	if err := r.Get(context.Background(), client.ObjectKeyFromObject(provider), &failedProvider); err != nil {
 		t.Fatal(err)
 	}
-	if failedProvider.Status.Phase != "Failed" {
+	if failedProvider.Status.Phase != providerPhaseCredentialMissing ||
+		!hasConditionReason(failedProvider.Status.Conditions, conditionCredentialResolved, reasonSecretNotFound) {
 		t.Fatalf("provider status after Secret deletion = %#v", failedProvider.Status)
 	}
 
@@ -2048,6 +2049,70 @@ func TestReconcileRecoversProviderAfterSecretDeletionAndRestoration(t *testing.T
 	}
 	if recovered.Status.Phase != resolver.PhaseReady || recovered.Status.OverlayDigest == "" || recovered.Status.OverlayGeneration == 0 {
 		t.Fatalf("recovery status = %#v", recovered.Status)
+	}
+	if credential := apiMeta.FindStatusCondition(recovered.Status.Conditions, conditionProviderCredential); credential == nil ||
+		credential.Status != metav1.ConditionTrue || credential.Reason != reasonReconciled {
+		t.Fatalf("recovered model credential condition = %#v", recovered.Status.Conditions)
+	}
+}
+
+// TestProviderCredentialStructuralValidation covers the CredentialResolved
+// condition matrix: the referenced Secret missing, lacking the api-key key,
+// holding an empty value, and structurally valid.
+func TestProviderCredentialStructuralValidation(t *testing.T) {
+	provider := func() *v1alpha1.ExternalProvider {
+		return &v1alpha1.ExternalProvider{
+			ObjectMeta: metav1.ObjectMeta{Name: "provider", Namespace: "tenant-a", UID: "provider-uid"},
+			Spec: v1alpha1.ExternalProviderSpec{
+				Provider: "openai", Endpoint: "api.example.com",
+				Auth: v1alpha1.AuthConfig{Type: "apikey", SecretRef: v1alpha1.NameReference{Name: "credentials"}},
+			},
+		}
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: "tenant-a"}, Data: map[string][]byte{"api-key": []byte("secret")}}
+	ait := controllerAITenant("tenant", "models-as-a-service", "tenant-a", "gateway", "tenant-a")
+	mtc := controllerMaasTenantConfig("tenant-a", "tenant", "models-as-a-service", "praxis")
+	for name, tc := range map[string]struct {
+		secret     *corev1.Secret
+		wantPhase  string
+		wantReason string
+	}{
+		"secret not found":   {wantPhase: providerPhaseCredentialMissing, wantReason: reasonSecretNotFound},
+		"key missing":        {secret: &corev1.Secret{ObjectMeta: secret.ObjectMeta, Data: map[string][]byte{"other": []byte("x")}}, wantPhase: providerPhaseCredentialMissing, wantReason: reasonKeyMissing},
+		"key empty":          {secret: &corev1.Secret{ObjectMeta: secret.ObjectMeta, Data: map[string][]byte{"api-key": {}}}, wantPhase: providerPhaseCredentialMissing, wantReason: reasonKeyEmpty},
+		"structurally valid": {secret: secret, wantPhase: resolver.PhaseReady, wantReason: reasonValidated},
+	} {
+		t.Run(name, func(t *testing.T) {
+			objects := []client.Object{provider(), ait, mtc}
+			if tc.secret != nil {
+				objects = append(objects, tc.secret)
+			}
+			r := controllerTestClient(t, objects...)
+			r.Namespace, r.GatewayName, r.GatewayNamespace, r.Network = "tenant-a", "gateway", "tenant-a", "external-model"
+			if _, err := r.ReconcileProvider(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(provider())}); err != nil {
+				t.Fatal(err)
+			}
+			var got v1alpha1.ExternalProvider
+			if err := r.Get(context.Background(), client.ObjectKey{Namespace: "tenant-a", Name: "provider"}, &got); err != nil {
+				t.Fatal(err)
+			}
+			credential := apiMeta.FindStatusCondition(got.Status.Conditions, conditionCredentialResolved)
+			if got.Status.Phase != tc.wantPhase || credential == nil || credential.Reason != tc.wantReason {
+				t.Fatalf("status = %s/%#v, want phase %s with CredentialResolved/%s", got.Status.Phase, credential, tc.wantPhase, tc.wantReason)
+			}
+			wantStatus := metav1.ConditionFalse
+			if tc.wantPhase == resolver.PhaseReady {
+				wantStatus = metav1.ConditionTrue
+			}
+			if credential.Status != wantStatus {
+				t.Fatalf("CredentialResolved = %s, want %s", credential.Status, wantStatus)
+			}
+			if strings.Contains(credential.Message, "secret") && name == "structurally valid" {
+				// The valid case reports structure only; the message must not
+				// carry Secret data (here the literal value "secret").
+				t.Fatalf("condition message discloses Secret data: %q", credential.Message)
+			}
+		})
 	}
 }
 
@@ -2116,8 +2181,11 @@ func TestReconcileProviderReportsTLSCredentialSecretInGatewayNamespace(t *testin
 		t.Helper()
 		status := reconcileStatus()
 		ready := apiMeta.FindStatusCondition(status.Conditions, conditionReady)
-		if status.Phase != providerPhaseFailed || ready == nil || ready.Status != metav1.ConditionFalse || ready.Message != errProviderCANotReady.Error() {
-			t.Fatalf("provider status = %#v, want Failed with %q", status, errProviderCANotReady)
+		credential := apiMeta.FindStatusCondition(status.Conditions, conditionCredentialResolved)
+		if status.Phase != providerPhaseCredentialMissing || ready == nil || ready.Status != metav1.ConditionFalse ||
+			ready.Message != errProviderCANotReady.Error() ||
+			credential == nil || credential.Status != metav1.ConditionFalse || credential.Reason != reasonCANotReady {
+			t.Fatalf("provider status = %#v, want CredentialMissing with %q and CredentialResolved/CANotReady", status, errProviderCANotReady)
 		}
 		if _, err := getRule(); !apierrors.IsNotFound(err) {
 			t.Fatalf("DestinationRule without its CA Secret: err = %v, want NotFound", err)
@@ -2168,8 +2236,8 @@ func TestSharedProviderReportsTLSCredentialSecretInGatewayNamespace(t *testing.T
 
 	// No MaasTenantConfig serves this namespace; attachments still render the
 	// credential, so its Secret is checked in the Gateway namespace.
-	if phase, ready := reconcileStatus(); phase != providerPhaseFailed || ready == nil || ready.Message != errProviderCANotReady.Error() {
-		t.Fatalf("provider = %s/%#v, want Failed with %q", phase, ready, errProviderCANotReady)
+	if phase, ready := reconcileStatus(); phase != providerPhaseCredentialMissing || ready == nil || ready.Message != errProviderCANotReady.Error() {
+		t.Fatalf("provider = %s/%#v, want CredentialMissing with %q", phase, ready, errProviderCANotReady)
 	}
 	caSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "provider-ca", Namespace: "openshift-ingress"}, Data: map[string][]byte{"cacert": testCACertificatePEM(t)}}
 	if err := r.Create(ctx, caSecret); err != nil {
@@ -4950,7 +5018,7 @@ func TestHomeModelPublicationReportsOneStatus(t *testing.T) {
 	}{
 		{name: "weight disabled takes precedence", publication: homeModelPublication{weightDisabled: true, denied: "denied", unserved: "unready", unroutedReason: reasonNoRoutes}, wantReason: reasonNoRoutes},
 		{name: "denied reference", publication: homeModelPublication{denied: "denied", unserved: "unready", unroutedReason: reasonNoRoutes}, wantReason: reasonRefNotPermitted},
-		{name: "unready credential", publication: homeModelPublication{unserved: "unready", unroutedReason: reasonNoRoutes}, wantReason: reasonProviderNotReady},
+		{name: "unready credential", publication: homeModelPublication{unserved: "unready", unroutedReason: reasonNoRoutes}, wantReason: reasonProviderCredentialNotReady},
 		{name: "unrouted", publication: homeModelPublication{unroutedReason: reasonNoRoutes, servingReason: reasonExtProcNotReady}, wantReason: reasonNoRoutes},
 		{name: "not serving yet", publication: homeModelPublication{servingReason: reasonExtProcNotReady}, wantReason: reasonExtProcNotReady},
 		{name: "ready", wantReason: reasonReconciled},

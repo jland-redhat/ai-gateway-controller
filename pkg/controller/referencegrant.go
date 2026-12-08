@@ -122,7 +122,7 @@ func (r *Reconciler) foreignProviders(ctx context.Context, modelNamespace, gatew
 		} else if err := r.validateProviderCACredential(ctx, &provider, gatewayNamespace); transientReadError(err) {
 			return nil, nil, err
 		} else if err != nil {
-			provider.Status.Phase = providerPhaseFailed
+			provider.Status.Phase = providerPhaseCredentialMissing
 		} else if inherited {
 			if err := r.validateProviderCredential(ctx, &provider); transientReadError(err) {
 				return nil, nil, err
