@@ -44,29 +44,37 @@ import (
 )
 
 const (
-	conditionReady                = "Ready"
-	conditionOverlayDistributed   = "OverlayDistributed"
-	reasonReconciled              = "Reconciled"
-	reasonValidated               = "Validated"
-	reasonReconcileFailed         = "ReconcileFailed"
-	reasonNotPraxis               = "NotPraxisTenant"
-	reasonTenantNotReady          = "TenantNotReady"
-	reasonNoRoutes                = "NoRoutes"
-	reasonProviderNotReady        = "ProviderNotReady"
-	providerPhasePending          = "Pending"
-	providerPhaseFailed           = "Failed"
-	providerServicePrefix         = "provider-"
-	providerSelectionSinkPrefix   = "provider-selection-required-"
-	selectedProviderHeader        = "X-AI-Routing-Candidate"
-	externalTenantLabel           = "inference.opendatahub.io/external-tenant"
-	externalTenantIDLabel         = "inference.opendatahub.io/external-tenant-id"
-	externalGatewayNameLabel      = "inference.opendatahub.io/external-gateway"
-	externalGatewayNamespaceLabel = "inference.opendatahub.io/external-gateway-namespace"
-	externalModelPreExtProcFilter = "envoy.filters.http.ext_proc.external-model-pre"
-	externalModelExtProcFilter    = "envoy.filters.http.ext_proc.external-model"
-	modelRoutePrefix              = "external-model-"
-	externalModelFinalizer        = "inference.opendatahub.io/external-model-cleanup"
-	externalProviderFinalizer     = "inference.opendatahub.io/external-provider-cleanup"
+	conditionReady                   = "Ready"
+	conditionOverlayDistributed      = "OverlayDistributed"
+	conditionCredentialResolved      = "CredentialResolved" //nolint:gosec // condition type name, not a credential
+	conditionProviderCredential      = "ProviderCredentialResolved"
+	reasonReconciled                 = "Reconciled"
+	reasonValidated                  = "Validated"
+	reasonReconcileFailed            = "ReconcileFailed"
+	reasonNotPraxis                  = "NotPraxisTenant"
+	reasonTenantNotReady             = "TenantNotReady"
+	reasonNoRoutes                   = "NoRoutes"
+	reasonProviderNotReady           = "ProviderNotReady"
+	reasonSecretNotFound             = "SecretNotFound"
+	reasonKeyMissing                 = "KeyMissing"
+	reasonKeyEmpty                   = "KeyEmpty"
+	reasonCANotReady                 = "CANotReady"
+	reasonProviderCredentialNotReady = "ProviderCredentialNotReady"
+	providerPhasePending             = "Pending"
+	providerPhaseFailed              = "Failed"
+	providerPhaseCredentialMissing   = "CredentialMissing" //nolint:gosec // phase name, not a credential
+	providerServicePrefix            = "provider-"
+	providerSelectionSinkPrefix      = "provider-selection-required-"
+	selectedProviderHeader           = "X-AI-Routing-Candidate"
+	externalTenantLabel              = "inference.opendatahub.io/external-tenant"
+	externalTenantIDLabel            = "inference.opendatahub.io/external-tenant-id"
+	externalGatewayNameLabel         = "inference.opendatahub.io/external-gateway"
+	externalGatewayNamespaceLabel    = "inference.opendatahub.io/external-gateway-namespace"
+	externalModelPreExtProcFilter    = "envoy.filters.http.ext_proc.external-model-pre"
+	externalModelExtProcFilter       = "envoy.filters.http.ext_proc.external-model"
+	modelRoutePrefix                 = "external-model-"
+	externalModelFinalizer           = "inference.opendatahub.io/external-model-cleanup"
+	externalProviderFinalizer        = "inference.opendatahub.io/external-provider-cleanup"
 )
 
 var (
@@ -77,6 +85,29 @@ var (
 // errProviderCANotReady reports a tls.credentialName Secret that is missing or
 // has no CA, without saying which (see validateProviderCACredential).
 var errProviderCANotReady = errors.New("tls.credentialName must name a Secret in the Gateway namespace with a PEM CA certificate in key cacert or ca.crt")
+
+// credentialError is a structural credential failure with a machine-readable
+// reason for the CredentialResolved condition: the referenced Secret is
+// missing, lacks the api-key key, holds an empty value, or (for
+// tls.credentialName) holds no usable CA. It never carries Secret data.
+type credentialError struct {
+	reason  string
+	message string
+	cause   error
+}
+
+func (e *credentialError) Error() string { return e.message }
+
+func (e *credentialError) Unwrap() error { return e.cause }
+
+// asCredentialFailure reports whether err is a structural credential failure.
+func asCredentialFailure(err error) (*credentialError, bool) {
+	var cred *credentialError
+	if errors.As(err, &cred) {
+		return cred, true
+	}
+	return nil, false
+}
 
 // Reconciler coordinates Praxis ExternalModel routes and ExternalProvider
 // transport. The model loop resolves one namespace-scoped route set and
@@ -617,7 +648,7 @@ func (r *Reconciler) ReconcileProvider(ctx context.Context, req reconcile.Reques
 	}
 	if validationErr != nil {
 		cleanupErr := r.cleanupProviderTransport(ctx, provider.Namespace, provider.Name)
-		if statusErr := r.updateProviderStatus(ctx, &provider, providerPhaseFailed, rejectionReason(validationErr), validationErr.Error()); statusErr != nil {
+		if statusErr := r.reportProviderValidationFailure(ctx, &provider, validationErr); statusErr != nil {
 			return reconcile.Result{}, statusErr
 		}
 		if cleanupErr != nil {
@@ -657,6 +688,9 @@ func (r *Reconciler) ReconcileProvider(ctx context.Context, req reconcile.Reques
 		if cleanupErr != nil {
 			return reconcile.Result{}, fmt.Errorf("%w; clean up partially applied provider transport: %w", err, cleanupErr)
 		}
+		return reconcile.Result{}, err
+	}
+	if err := r.updateProviderCredentialStatus(ctx, &provider, nil); err != nil {
 		return reconcile.Result{}, err
 	}
 	if err := r.updateProviderStatus(ctx, &provider, resolver.PhaseReady, reasonReconciled, "provider Secret reference and transport resources are ready"); err != nil {
@@ -712,8 +746,14 @@ func (r *Reconciler) reconcileAttachmentOnlyProvider(ctx context.Context, provid
 	if controllerutil.ContainsFinalizer(provider, externalProviderFinalizer) {
 		result.RequeueAfter = 30 * time.Second
 	}
+	if _, ok := asCredentialFailure(validationErr); ok {
+		return result, r.reportProviderValidationFailure(ctx, provider, validationErr)
+	}
 	if validationErr != nil {
 		return result, r.updateProviderStatus(ctx, provider, providerPhaseFailed, rejectionReason(validationErr), validationErr.Error())
+	}
+	if err := r.updateProviderCredentialStatus(ctx, provider, nil); err != nil {
+		return result, err
 	}
 	return result, r.updateProviderStatus(ctx, provider, resolver.PhaseReady, reasonValidated, "provider Secret reference is ready; Gateway attachments apply its transport")
 }
@@ -1019,7 +1059,7 @@ func (r *Reconciler) finishHomeModelPublication(ctx context.Context, publication
 	case publication.denied != "":
 		statusErr = publication.report(false, reasonRefNotPermitted, publication.denied, nil)
 	case publication.unserved != "":
-		statusErr = publication.report(false, reasonProviderNotReady, publication.unserved, nil)
+		statusErr = publication.report(false, reasonProviderCredentialNotReady, publication.unserved, nil)
 	case publication.unroutedReason != "":
 		statusErr = publication.report(false, publication.unroutedReason, publication.unroutedMessage, nil)
 	case publication.servingReason != "":
@@ -2116,7 +2156,12 @@ func (r *Reconciler) checkedProvider(ctx context.Context, provider *v1alpha1.Ext
 		}
 	}
 	if err != nil {
-		checked.Status.Phase = providerPhaseFailed
+		if cred, ok := asCredentialFailure(err); ok {
+			checked.Status.Phase = providerPhaseCredentialMissing
+			setCondition(&checked.Status.Conditions, conditionCredentialResolved, metav1.ConditionFalse, cred.reason, cred.message)
+		} else {
+			checked.Status.Phase = providerPhaseFailed
+		}
 		setCondition(&checked.Status.Conditions, conditionReady, metav1.ConditionFalse, reasonReconcileFailed, err.Error())
 	}
 	return checked, nil
@@ -2129,7 +2174,9 @@ func (r *Reconciler) checkedProvider(ctx context.Context, provider *v1alpha1.Ext
 // Secret does not exist, taking the CA from the cacert key, or from ca.crt.
 // Tenants cannot read the Gateway namespace, so a missing Secret and one
 // without a CA return the same errProviderCANotReady; a failed read is
-// returned for retry.
+// returned for retry. A missing or unusable CA is a credential failure
+// (reason CANotReady on the CredentialResolved condition), not a generic
+// reconcile failure.
 func (r *Reconciler) validateProviderCACredential(ctx context.Context, p *v1alpha1.ExternalProvider, gatewayNamespace string) error {
 	name := strings.TrimSpace(p.Spec.Config["tls.credentialName"])
 	if name == "" {
@@ -2144,7 +2191,7 @@ func (r *Reconciler) validateProviderCACredential(ctx context.Context, p *v1alph
 		err = r.APIReader.Get(ctx, client.ObjectKey{Namespace: gatewayNamespace, Name: name}, &secret)
 	}
 	if apierrors.IsNotFound(err) {
-		return errProviderCANotReady
+		return &credentialError{reason: reasonCANotReady, message: errProviderCANotReady.Error(), cause: errProviderCANotReady}
 	}
 	if err != nil {
 		return fmt.Errorf("read tls.credentialName Secret: %w", err)
@@ -2154,11 +2201,17 @@ func (r *Reconciler) validateProviderCACredential(ctx context.Context, p *v1alph
 		ca = secret.Data["ca.crt"]
 	}
 	if !x509.NewCertPool().AppendCertsFromPEM(ca) {
-		return errProviderCANotReady
+		return &credentialError{reason: reasonCANotReady, message: errProviderCANotReady.Error(), cause: errProviderCANotReady}
 	}
 	return nil
 }
 
+// validateProviderCredential checks that the Secret referenced by
+// auth.secretRef exists in the provider namespace and structurally holds the
+// api-key data key with a non-empty value. Only structure is checked; the
+// value is never logged or reported. Structural failures are
+// credentialErrors, so the caller can report them as CredentialResolved
+// conditions; transient read failures are plain errors for retry.
 func (r *Reconciler) validateProviderCredential(ctx context.Context, p *v1alpha1.ExternalProvider) error {
 	if r.APIReader == nil {
 		return errors.New("APIReader is required for credential Secret reads")
@@ -2166,10 +2219,25 @@ func (r *Reconciler) validateProviderCredential(ctx context.Context, p *v1alpha1
 	key := client.ObjectKey{Namespace: p.Namespace, Name: p.Spec.Auth.SecretRef.Name}
 	var secret corev1.Secret
 	if err := r.APIReader.Get(ctx, key, &secret); err != nil {
-		return fmt.Errorf("provider credential Secret %s/%s is not ready: %w", key.Namespace, key.Name, err)
+		if apierrors.IsNotFound(err) {
+			return &credentialError{
+				reason:  reasonSecretNotFound,
+				message: fmt.Sprintf("provider credential Secret %s/%s is not found", key.Namespace, key.Name),
+			}
+		}
+		return fmt.Errorf("read provider credential Secret %s/%s: %w", key.Namespace, key.Name, err)
 	}
 	if _, ok := secret.Data["api-key"]; !ok {
-		return fmt.Errorf("provider credential Secret %s/%s is missing key api-key", key.Namespace, key.Name)
+		return &credentialError{
+			reason:  reasonKeyMissing,
+			message: fmt.Sprintf("provider credential Secret %s/%s is missing key api-key", key.Namespace, key.Name),
+		}
+	}
+	if len(secret.Data["api-key"]) == 0 {
+		return &credentialError{
+			reason:  reasonKeyEmpty,
+			message: fmt.Sprintf("provider credential Secret %s/%s has an empty api-key", key.Namespace, key.Name),
+		}
 	}
 	return nil
 }
@@ -2734,6 +2802,34 @@ func setOwnerReference(obj *unstructured.Unstructured, owner client.Object) {
 	}})
 }
 
+// reportProviderValidationFailure reports a provider whose validation failed.
+// A structural credential failure is not a configuration error: it reports as
+// CredentialMissing with the CredentialResolved condition, so an out-of-order
+// Secret creation reads as a recoverable wait rather than a broken provider.
+// Any other failure reports as Failed with its rejection reason.
+func (r *Reconciler) reportProviderValidationFailure(ctx context.Context, p *v1alpha1.ExternalProvider, validationErr error) error {
+	if _, ok := asCredentialFailure(validationErr); ok {
+		return r.updateProviderCredentialStatus(ctx, p, validationErr)
+	}
+	return r.updateProviderStatus(ctx, p, providerPhaseFailed, rejectionReason(validationErr), validationErr.Error())
+}
+
+// updateProviderCredentialStatus reports the provider with the
+// CredentialResolved condition reflecting validation of its credential
+// material: True when validationErr is nil, False with the failure's reason
+// when validationErr is a structural credentialError. A phase of
+// providerPhaseCredentialMissing keeps Ready suppressed while the Secret is
+// unresolved, without implying a configuration error.
+func (r *Reconciler) updateProviderCredentialStatus(ctx context.Context, p *v1alpha1.ExternalProvider, validationErr error) error {
+	if cred, ok := asCredentialFailure(validationErr); ok {
+		setCondition(&p.Status.Conditions, conditionCredentialResolved, metav1.ConditionFalse, cred.reason, cred.message)
+		return r.updateProviderStatus(ctx, p, providerPhaseCredentialMissing, cred.reason, cred.message)
+	}
+	setCondition(&p.Status.Conditions, conditionCredentialResolved, metav1.ConditionTrue, reasonValidated,
+		"provider credential Secret is present and structurally valid")
+	return nil
+}
+
 func (r *Reconciler) updateProviderStatus(ctx context.Context, p *v1alpha1.ExternalProvider, phase, reason, message string) error {
 	old := p.DeepCopy()
 	p.Status.ObservedGeneration = p.Generation
@@ -2761,6 +2857,8 @@ func (r *Reconciler) updateModelStatus(ctx context.Context, m *v1alpha1.External
 		if len(m.Spec.GatewayRefs) <= 1 {
 			m.Status.HTTPRouteName = modelRouteName(m.Name)
 		}
+		setCondition(&m.Status.Conditions, conditionProviderCredential, metav1.ConditionTrue, reasonReconciled,
+			"referenced ExternalProvider credentials are resolved")
 		if env != nil {
 			m.Status.OverlayDigest = env.Revision.Value
 			m.Status.OverlayGeneration = env.Provenance.SourceGeneration
@@ -2772,6 +2870,15 @@ func (r *Reconciler) updateModelStatus(ctx context.Context, m *v1alpha1.External
 			m.Status.Phase = modelPhasePending
 		}
 		setCondition(&m.Status.Conditions, conditionOverlayDistributed, metav1.ConditionFalse, reason, message)
+		// The upstream provider credential is its own dependency: report it
+		// separately so a credential wait is distinguishable from this
+		// model's own failure.
+		if reason == reasonProviderCredentialNotReady {
+			setCondition(&m.Status.Conditions, conditionProviderCredential, metav1.ConditionFalse, reason, message)
+		} else {
+			setCondition(&m.Status.Conditions, conditionProviderCredential, metav1.ConditionTrue, reasonReconciled,
+				"referenced ExternalProvider credentials are resolved")
+		}
 		if r.staleRouteName(ctx, m) {
 			m.Status.HTTPRouteName = ""
 		}

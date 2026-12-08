@@ -1061,8 +1061,8 @@ func TestProviderOutsideTenantNamespacesReportsItsOwnConfiguration(t *testing.T)
 		t.Fatal(err)
 	}
 	reconcileProvider()
-	if phase, _, _ := providerStatus(); phase != providerPhaseFailed {
-		t.Fatalf("provider without its Secret = %s, want %s", phase, providerPhaseFailed)
+	if phase, _, _ := providerStatus(); phase != providerPhaseCredentialMissing {
+		t.Fatalf("provider without its Secret = %s, want %s", phase, providerPhaseCredentialMissing)
 	}
 	// A tenant claim moves the same provider to the owned path. maas-controller
 	// has not created the MaasTenantConfig yet, which is Praxis-default, so the
