@@ -1347,7 +1347,12 @@ func (r *Reconciler) resolveAttachedModel(ctx context.Context, t attachmentTenan
 			}
 		}
 		if err != nil {
-			checked.Status.Phase = providerPhaseFailed
+			if cred, ok := asCredentialFailure(err); ok {
+				checked.Status.Phase = providerPhaseCredentialMissing
+				setCondition(&checked.Status.Conditions, conditionCredentialResolved, metav1.ConditionFalse, cred.reason, cred.message)
+			} else {
+				checked.Status.Phase = providerPhaseFailed
+			}
 			setCondition(&checked.Status.Conditions, conditionReady, metav1.ConditionFalse, reasonReconcileFailed, err.Error())
 		}
 		providerPtrs = append(providerPtrs, checked)
@@ -1357,7 +1362,7 @@ func (r *Reconciler) resolveAttachedModel(ctx context.Context, t attachmentTenan
 		return err
 	}
 	set, err := resolver.ResolveWithAPITranslation([]*v1alpha1.ExternalModel{m}, append(providerPtrs, foreign...), t.apiTranslationEnabled)
-	set, _, err = skipUnreadyCredentials(set, err, unready)
+	set, unserved, err := skipUnreadyCredentials(set, err, unready)
 	if err == nil {
 		err = r.validateResolvedCredentials(ctx, set.Routes())
 	}
@@ -1374,7 +1379,11 @@ func (r *Reconciler) resolveAttachedModel(ctx context.Context, t attachmentTenan
 			candidate.reason, candidate.message = reasonRefNotPermitted, denied
 		case errors.Is(err, resolver.ErrNoRoutes):
 			candidate.reason = reasonProviderNotReady
-			if reason, message, ok := unroutedStatus(set, m.Namespace+"/"+m.Name); ok {
+			if message := unserved[m.Namespace+"/"+m.Name]; message != "" {
+				// Every route of this model inherits the credential of an
+				// unready provider: report the upstream dependency.
+				candidate.reason, candidate.message = reasonProviderCredentialNotReady, message
+			} else if reason, message, ok := unroutedStatus(set, m.Namespace+"/"+m.Name); ok {
 				// The skipped references, not only that none resolved.
 				candidate.reason, candidate.message = reason, message
 			}
