@@ -2151,8 +2151,8 @@ func TestDeletedCredentialSourceWithdrawsAttachment(t *testing.T) {
 	if err != nil || result.RequeueAfter != 0 {
 		t.Fatalf("finish attachment drain after credential loss: result=%#v err=%v", result, err)
 	}
-	if got := getModel(t, r, model); readyReason(got) != reasonProviderNotReady {
-		t.Fatalf("reason = %q, want %q", readyReason(got), reasonProviderNotReady)
+	if got := getModel(t, r, model); readyReason(got) != reasonProviderCredentialNotReady {
+		t.Fatalf("reason = %q, want %q", readyReason(got), reasonProviderCredentialNotReady)
 	}
 	// The copy must not keep serving a credential its source no longer holds.
 	assertAttachmentWithdrawn(t, r)
@@ -2226,8 +2226,8 @@ func TestAttachmentChecksProviderCAInItsGatewayNamespace(t *testing.T) {
 
 	reconcileModel(t, r, model)
 	result := apiMeta.FindStatusCondition(gatewayResult(t, getModel(t, r, model), gatewayB).Conditions, conditionReady)
-	if result == nil || result.Reason != reasonProviderNotReady || !strings.Contains(result.Message, errProviderCANotReady.Error()) {
-		t.Fatalf("attachment without a CA in its Gateway namespace = %#v, want %s", result, reasonProviderNotReady)
+	if result == nil || result.Reason != reasonProviderCredentialNotReady || !strings.Contains(result.Message, errProviderCANotReady.Error()) {
+		t.Fatalf("attachment without a CA in its Gateway namespace = %#v, want %s", result, reasonProviderCredentialNotReady)
 	}
 	if attachmentRouteExists(t, r, model) {
 		t.Fatal("attachment without a CA in its Gateway namespace has a route")

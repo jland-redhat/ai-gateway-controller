@@ -1391,7 +1391,7 @@ func TestReconcilePendingPraxisTenantWithGatewayRefPublishes(t *testing.T) {
 			Ref: v1alpha1.ExternalProviderReference{Name: provider.Name}, TargetModel: "client-model", APIFormat: "openai-chat", Path: "/v1/chat/completions",
 		}}},
 	}
-	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: "tenant-a"}, Data: map[string][]byte{"api-key": []byte("secret")}}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: "tenant-a"}, Data: map[string][]byte{"api-key": []byte("sk-never-disclosed-marker")}}
 	ait := controllerAITenant("tenant", "models-as-a-service", "tenant-a", "gateway", "gateway-system")
 	status, ok := ait.Object["status"].(map[string]any)
 	if !ok {
@@ -2022,7 +2022,7 @@ func TestReconcileRecoversProviderAfterSecretDeletionAndRestoration(t *testing.T
 	if err := r.Get(context.Background(), client.ObjectKeyFromObject(model), &failed); err != nil {
 		t.Fatal(err)
 	}
-	if failed.Status.Phase != "Failed" || !hasConditionReason(failed.Status.Conditions, conditionReady, reasonProviderNotReady) {
+	if failed.Status.Phase != "Failed" || !hasConditionReason(failed.Status.Conditions, conditionReady, reasonProviderCredentialNotReady) {
 		t.Fatalf("missing-secret status = %#v", failed.Status)
 	}
 	var failedProvider v1alpha1.ExternalProvider
@@ -2099,7 +2099,7 @@ func TestProviderCredentialStructuralValidation(t *testing.T) {
 			}
 			credential := apiMeta.FindStatusCondition(got.Status.Conditions, conditionCredentialResolved)
 			if got.Status.Phase != tc.wantPhase || credential == nil || credential.Reason != tc.wantReason {
-				t.Fatalf("status = %s/%#v, want phase %s with CredentialResolved/%s", got.Status.Phase, credential, tc.wantPhase, tc.wantReason)
+				t.Fatalf("status = %#v, want phase %s with CredentialResolved/%s", got.Status, tc.wantPhase, tc.wantReason)
 			}
 			wantStatus := metav1.ConditionFalse
 			if tc.wantPhase == resolver.PhaseReady {
@@ -2108,10 +2108,14 @@ func TestProviderCredentialStructuralValidation(t *testing.T) {
 			if credential.Status != wantStatus {
 				t.Fatalf("CredentialResolved = %s, want %s", credential.Status, wantStatus)
 			}
-			if strings.Contains(credential.Message, "secret") && name == "structurally valid" {
-				// The valid case reports structure only; the message must not
-				// carry Secret data (here the literal value "secret").
-				t.Fatalf("condition message discloses Secret data: %q", credential.Message)
+			// Every message in the matrix — success and failure — reports
+			// structure only: Secret coordinates are fine, values are not.
+			// The valid Secret holds a unique marker value; no condition
+			// message may carry it (nor the unrelated data value "x").
+			for _, forbidden := range []string{"sk-never-disclosed-marker", "x"} {
+				if strings.Contains(credential.Message, forbidden) {
+					t.Fatalf("condition message discloses Secret data: %q", credential.Message)
+				}
 			}
 		})
 	}
@@ -4826,8 +4830,9 @@ func TestReconcileProviderClaimsOwnershipWhenMaasTenantConfigMissing(t *testing.
 	if got.Status.Phase != providerPhasePending {
 		t.Fatalf("status phase = %q, want Pending while waiting for MaasTenantConfig", got.Status.Phase)
 	}
-	if !strings.Contains(got.Status.Conditions[0].Message, "MaasTenantConfig/default-tenant is missing") {
-		t.Fatalf("status message = %q", got.Status.Conditions[0].Message)
+	pending := apiMeta.FindStatusCondition(got.Status.Conditions, conditionReady)
+	if pending == nil || !strings.Contains(pending.Message, "MaasTenantConfig/default-tenant is missing") {
+		t.Fatalf("status message = %#v", pending)
 	}
 }
 
@@ -4859,8 +4864,9 @@ func TestReconcileProviderClaimsOwnershipInTenantNamespaceAwaitingMaasTenantConf
 	if got.Status.Phase != providerPhasePending {
 		t.Fatalf("status phase = %q, want Pending while waiting for MaasTenantConfig", got.Status.Phase)
 	}
-	if !strings.Contains(got.Status.Conditions[0].Message, "waiting for maas-controller") {
-		t.Fatalf("status message = %q", got.Status.Conditions[0].Message)
+	pending := apiMeta.FindStatusCondition(got.Status.Conditions, conditionReady)
+	if pending == nil || !strings.Contains(pending.Message, "waiting for maas-controller") {
+		t.Fatalf("status message = %#v", pending)
 	}
 }
 
@@ -4919,8 +4925,8 @@ func TestReconcileProviderClaimsAndReportsPendingWhenTenantResolutionFails(t *te
 			if !hasConditionReason(got.Status.Conditions, conditionReady, reasonTenantNotReady) {
 				t.Fatalf("provider conditions = %#v, want Ready with reason %q", got.Status.Conditions, reasonTenantNotReady)
 			}
-			if !strings.Contains(got.Status.Conditions[0].Message, tc.message) {
-				t.Fatalf("status message = %q, want it to explain the failure", got.Status.Conditions[0].Message)
+			if pending := apiMeta.FindStatusCondition(got.Status.Conditions, conditionReady); pending == nil || !strings.Contains(pending.Message, tc.message) {
+				t.Fatalf("status message = %#v, want it to explain the failure", pending)
 			}
 		})
 	}

@@ -62,7 +62,7 @@ const (
 	reasonProviderCredentialNotReady = "ProviderCredentialNotReady"
 	providerPhasePending             = "Pending"
 	providerPhaseFailed              = "Failed"
-	providerPhaseCredentialMissing   = "CredentialMissing" //nolint:gosec // phase name, not a credential
+	providerPhaseCredentialMissing   = resolver.PhaseCredentialMissing
 	providerServicePrefix            = "provider-"
 	providerSelectionSinkPrefix      = "provider-selection-required-"
 	selectedProviderHeader           = "X-AI-Routing-Candidate"
@@ -598,8 +598,10 @@ func (r *Reconciler) ReconcileProvider(ctx context.Context, req reconcile.Reques
 		return r.releaseProviderClaim(ctx, &provider)
 	}
 	validationErr := r.validateProvider(ctx, &provider)
+	verdict := credentialVerdict{}
 	if validationErr == nil {
 		validationErr = r.validateProviderCredential(ctx, &provider)
+		verdict = credentialVerdictOf(validationErr)
 	}
 	if live.missingConfig {
 		// A namespace no tenant claims is served only through Gateway
@@ -617,7 +619,7 @@ func (r *Reconciler) ReconcileProvider(ctx context.Context, req reconcile.Reques
 			return reconcile.Result{}, err
 		}
 		if !tenantNamespace {
-			return r.reconcileAttachmentOnlyProvider(ctx, &provider, validationErr)
+			return r.reconcileAttachmentOnlyProvider(ctx, &provider, validationErr, verdict)
 		}
 	}
 	// Claim the provider before any tenant gate: an absent MaasTenantConfig is
@@ -626,11 +628,11 @@ func (r *Reconciler) ReconcileProvider(ctx context.Context, req reconcile.Reques
 		return reconcile.Result{}, err
 	}
 	if message := providerTenantReadinessMessage(live); message != "" {
-		return reconcile.Result{}, r.updateProviderStatus(ctx, &provider, providerPhasePending, reasonTenantNotReady, message)
+		return reconcile.Result{}, r.updateProviderStatusWithCredential(ctx, &provider, providerPhasePending, reasonTenantNotReady, message, verdict)
 	}
 	gatewayName, gatewayNamespace, gatewayReady := tenant.GatewayRef(live.aitenant)
 	if !gatewayReady {
-		return reconcile.Result{}, r.updateProviderStatus(ctx, &provider, providerPhasePending, reasonTenantNotReady, "AITenant Gateway reference is not ready")
+		return reconcile.Result{}, r.updateProviderStatusWithCredential(ctx, &provider, providerPhasePending, reasonTenantNotReady, "AITenant Gateway reference is not ready", verdict)
 	}
 	want := modelTenantContext{
 		aitenantUID: live.aitenant.GetUID(), mtcUID: live.mtc.GetUID(),
@@ -645,10 +647,13 @@ func (r *Reconciler) ReconcileProvider(ctx context.Context, req reconcile.Reques
 			// instead of withdrawing its transport and reporting it Failed.
 			return reconcile.Result{}, validationErr
 		}
+		if cred, ok := asCredentialFailure(validationErr); ok {
+			verdict.credential = cred
+		}
 	}
 	if validationErr != nil {
 		cleanupErr := r.cleanupProviderTransport(ctx, provider.Namespace, provider.Name)
-		if statusErr := r.reportProviderValidationFailure(ctx, &provider, validationErr); statusErr != nil {
+		if statusErr := r.reportProviderValidationFailure(ctx, &provider, validationErr, verdict); statusErr != nil {
 			return reconcile.Result{}, statusErr
 		}
 		if cleanupErr != nil {
@@ -665,8 +670,8 @@ func (r *Reconciler) ReconcileProvider(ctx context.Context, req reconcile.Reques
 		// provider. The error names the cause: the length, or a dot that the
 		// hashed name truncates away. Its "cannot be rendered" prefix is dropped:
 		// the provider is Ready for the other namespaces.
-		return reconcile.Result{}, r.updateProviderStatus(ctx, &provider, resolver.PhaseReady, reasonReconciled,
-			"provider Secret reference is ready; "+strings.TrimPrefix(localErr.Error(), resolver.ErrInvalidProviderName.Error()+": "))
+		return reconcile.Result{}, r.updateProviderStatusWithCredential(ctx, &provider, resolver.PhaseReady, reasonReconciled,
+			"provider Secret reference is ready; "+strings.TrimPrefix(localErr.Error(), resolver.ErrInvalidProviderName.Error()+": "), verdict)
 	}
 
 	valid, err := r.livePraxisBeforeWrite(ctx, provider.Namespace, want)
@@ -682,7 +687,7 @@ func (r *Reconciler) ReconcileProvider(ctx context.Context, req reconcile.Reques
 	}
 	if err != nil {
 		cleanupErr := r.cleanupProviderTransport(ctx, provider.Namespace, provider.Name)
-		if statusErr := r.updateProviderStatus(ctx, &provider, providerPhaseFailed, reasonReconcileFailed, err.Error()); statusErr != nil {
+		if statusErr := r.updateProviderStatusWithCredential(ctx, &provider, providerPhaseFailed, reasonReconcileFailed, err.Error(), verdict); statusErr != nil {
 			return reconcile.Result{}, statusErr
 		}
 		if cleanupErr != nil {
@@ -690,10 +695,7 @@ func (r *Reconciler) ReconcileProvider(ctx context.Context, req reconcile.Reques
 		}
 		return reconcile.Result{}, err
 	}
-	if err := r.updateProviderCredentialStatus(ctx, &provider, nil); err != nil {
-		return reconcile.Result{}, err
-	}
-	if err := r.updateProviderStatus(ctx, &provider, resolver.PhaseReady, reasonReconciled, "provider Secret reference and transport resources are ready"); err != nil {
+	if err := r.updateProviderStatusWithCredential(ctx, &provider, resolver.PhaseReady, reasonReconciled, "provider Secret reference and transport resources are ready", verdict); err != nil {
 		return reconcile.Result{}, err
 	}
 	return reconcile.Result{}, nil
@@ -727,7 +729,7 @@ func (r *Reconciler) releaseProviderClaim(ctx context.Context, provider *v1alpha
 // reconcileAttachmentOnlyProvider reports the status of a provider in a
 // namespace no tenant claims, given the result of its own validation, and
 // releases its deletion protection once no attachment uses it.
-func (r *Reconciler) reconcileAttachmentOnlyProvider(ctx context.Context, provider *v1alpha1.ExternalProvider, validationErr error) (reconcile.Result, error) {
+func (r *Reconciler) reconcileAttachmentOnlyProvider(ctx context.Context, provider *v1alpha1.ExternalProvider, validationErr error, verdict credentialVerdict) (reconcile.Result, error) {
 	if err := r.releaseUnusedAttachmentProvider(ctx, provider); err != nil {
 		return reconcile.Result{}, err
 	}
@@ -741,21 +743,18 @@ func (r *Reconciler) reconcileAttachmentOnlyProvider(ctx context.Context, provid
 			// instead of reporting it Failed.
 			return reconcile.Result{}, validationErr
 		}
+		if cred, ok := asCredentialFailure(validationErr); ok {
+			verdict.credential = cred
+		}
 	}
 	result := reconcile.Result{}
 	if controllerutil.ContainsFinalizer(provider, externalProviderFinalizer) {
 		result.RequeueAfter = 30 * time.Second
 	}
-	if _, ok := asCredentialFailure(validationErr); ok {
-		return result, r.reportProviderValidationFailure(ctx, provider, validationErr)
-	}
 	if validationErr != nil {
-		return result, r.updateProviderStatus(ctx, provider, providerPhaseFailed, rejectionReason(validationErr), validationErr.Error())
+		return result, r.reportProviderValidationFailure(ctx, provider, validationErr, verdict)
 	}
-	if err := r.updateProviderCredentialStatus(ctx, provider, nil); err != nil {
-		return result, err
-	}
-	return result, r.updateProviderStatus(ctx, provider, resolver.PhaseReady, reasonValidated, "provider Secret reference is ready; Gateway attachments apply its transport")
+	return result, r.updateProviderStatusWithCredential(ctx, provider, resolver.PhaseReady, reasonValidated, "provider Secret reference is ready; Gateway attachments apply its transport", verdict)
 }
 
 func (r *Reconciler) ensureExternalProviderFinalizer(ctx context.Context, provider *v1alpha1.ExternalProvider) error {
@@ -1172,6 +1171,11 @@ func unroutedStatus(set *resolver.ResolvedRouteSet, modelRef string) (reason, me
 		skips = append(skips, fmt.Sprintf("provider %s: %s", skip.ProviderRef, skip.Message))
 		if skip.Reason == resolver.SkipRefNotPermitted {
 			reason = reasonRefNotPermitted
+		}
+		if skip.Reason == resolver.SkipProviderCredentialNotReady {
+			// The blocker is the provider's credential Secret, not its
+			// networking: the model reports the upstream dependency.
+			reason = reasonProviderCredentialNotReady
 		}
 	}
 	if set.Models[i].ExcludedByTranslationPolicy() {
@@ -2156,12 +2160,14 @@ func (r *Reconciler) checkedProvider(ctx context.Context, provider *v1alpha1.Ext
 		}
 	}
 	if err != nil {
-		if cred, ok := asCredentialFailure(err); ok {
+		if _, ok := asCredentialFailure(err); ok {
 			checked.Status.Phase = providerPhaseCredentialMissing
-			setCondition(&checked.Status.Conditions, conditionCredentialResolved, metav1.ConditionFalse, cred.reason, cred.message)
 		} else {
 			checked.Status.Phase = providerPhaseFailed
 		}
+		// Only the phase and the Ready condition are consumed (by the
+		// resolver and the model-status reporters); this copy is never
+		// persisted, so no other condition is written here.
 		setCondition(&checked.Status.Conditions, conditionReady, metav1.ConditionFalse, reasonReconcileFailed, err.Error())
 	}
 	return checked, nil
@@ -2271,6 +2277,12 @@ func (r *Reconciler) validateResolvedCredentials(ctx context.Context, routes []r
 		}
 		if _, ok := secret.Data[route.SecretKey]; !ok {
 			return fmt.Errorf("%w: Secret %s/%s is missing key %s", errCredentialNotReady, key.Namespace, key.Name, route.SecretKey)
+		}
+		if len(secret.Data[route.SecretKey]) == 0 {
+			// One contract with validateProviderCredential: an empty value is
+			// a structural failure, not a valid credential that will merely
+			// fail auth at the provider.
+			return fmt.Errorf("%w: Secret %s/%s has an empty key %s", errCredentialNotReady, key.Namespace, key.Name, route.SecretKey)
 		}
 	}
 	return nil
@@ -2802,32 +2814,61 @@ func setOwnerReference(obj *unstructured.Unstructured, owner client.Object) {
 	}})
 }
 
+// credentialVerdict carries what credential validation concluded this
+// reconcile, so the status writer that persists the phase can record the
+// matching CredentialResolved condition at write time. The condition cannot
+// be set earlier on the reconciled object: an intervening spec patch (the
+// finalizer claim) returns the server's status and overwrites it.
+type credentialVerdict struct {
+	// checked reports whether credential material was read this pass; until
+	// then the previous condition stands.
+	checked bool
+	// credential is the structural failure found, nil when valid.
+	credential *credentialError
+}
+
+// credentialVerdictOf summarizes the provider's own api-key validation.
+func credentialVerdictOf(validationErr error) credentialVerdict {
+	if cred, ok := asCredentialFailure(validationErr); ok {
+		return credentialVerdict{checked: true, credential: cred}
+	}
+	return credentialVerdict{checked: validationErr == nil}
+}
+
+// apply records the verdict on the provider's in-memory status: True when the
+// credential validated, False with the failure's reason when it did not. It
+// leaves any previous condition untouched when validation did not run.
+func (v credentialVerdict) apply(p *v1alpha1.ExternalProvider) {
+	if !v.checked {
+		return
+	}
+	if v.credential != nil {
+		setCondition(&p.Status.Conditions, conditionCredentialResolved, metav1.ConditionFalse, v.credential.reason, v.credential.message)
+		return
+	}
+	setCondition(&p.Status.Conditions, conditionCredentialResolved, metav1.ConditionTrue, reasonValidated,
+		"provider credential Secret is present and structurally valid")
+}
+
 // reportProviderValidationFailure reports a provider whose validation failed.
 // A structural credential failure is not a configuration error: it reports as
 // CredentialMissing with the CredentialResolved condition, so an out-of-order
 // Secret creation reads as a recoverable wait rather than a broken provider.
 // Any other failure reports as Failed with its rejection reason.
-func (r *Reconciler) reportProviderValidationFailure(ctx context.Context, p *v1alpha1.ExternalProvider, validationErr error) error {
-	if _, ok := asCredentialFailure(validationErr); ok {
-		return r.updateProviderCredentialStatus(ctx, p, validationErr)
+func (r *Reconciler) reportProviderValidationFailure(ctx context.Context, p *v1alpha1.ExternalProvider, validationErr error, verdict credentialVerdict) error {
+	verdict.apply(p)
+	if cred, ok := asCredentialFailure(validationErr); ok {
+		return r.updateProviderStatus(ctx, p, providerPhaseCredentialMissing, cred.reason, cred.message)
 	}
 	return r.updateProviderStatus(ctx, p, providerPhaseFailed, rejectionReason(validationErr), validationErr.Error())
 }
 
-// updateProviderCredentialStatus reports the provider with the
-// CredentialResolved condition reflecting validation of its credential
-// material: True when validationErr is nil, False with the failure's reason
-// when validationErr is a structural credentialError. A phase of
-// providerPhaseCredentialMissing keeps Ready suppressed while the Secret is
-// unresolved, without implying a configuration error.
-func (r *Reconciler) updateProviderCredentialStatus(ctx context.Context, p *v1alpha1.ExternalProvider, validationErr error) error {
-	if cred, ok := asCredentialFailure(validationErr); ok {
-		setCondition(&p.Status.Conditions, conditionCredentialResolved, metav1.ConditionFalse, cred.reason, cred.message)
-		return r.updateProviderStatus(ctx, p, providerPhaseCredentialMissing, cred.reason, cred.message)
-	}
-	setCondition(&p.Status.Conditions, conditionCredentialResolved, metav1.ConditionTrue, reasonValidated,
-		"provider credential Secret is present and structurally valid")
-	return nil
+// updateProviderStatusWithCredential records the credential verdict's
+// CredentialResolved condition at write time, then persists the phase, so
+// every exit carries a condition matching this pass's validation.
+func (r *Reconciler) updateProviderStatusWithCredential(ctx context.Context, p *v1alpha1.ExternalProvider, phase, reason, message string, verdict credentialVerdict) error {
+	verdict.apply(p)
+	return r.updateProviderStatus(ctx, p, phase, reason, message)
 }
 
 func (r *Reconciler) updateProviderStatus(ctx context.Context, p *v1alpha1.ExternalProvider, phase, reason, message string) error {
@@ -2839,7 +2880,13 @@ func (r *Reconciler) updateProviderStatus(ctx context.Context, p *v1alpha1.Exter
 		return nil
 	}
 	if err := r.Status().Patch(ctx, p, client.MergeFrom(old)); err != nil {
-		if !apierrors.IsConflict(err) {
+		if apierrors.IsInvalid(err) {
+			// A schema rejection is permanent: the installed CRD is older
+			// than this controller (e.g. the CredentialMissing phase before
+			// the CRD rolls out), and retrying cannot fix it. Say so rather
+			// than surfacing an endless generic write failure.
+			r.Log.Error(err, "provider status write rejected by the installed CRD schema; the CRD may need an update", "provider", p.Name)
+		} else if !apierrors.IsConflict(err) {
 			r.Log.Error(err, "update provider status", "provider", p.Name)
 		}
 		return fmt.Errorf("update provider status %s/%s: %w", p.Namespace, p.Name, err)

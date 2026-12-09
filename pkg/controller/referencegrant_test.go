@@ -291,7 +291,7 @@ func TestAttachedModelOverrideCredentialIsModelLocalWithoutFallback(t *testing.T
 	if err != nil || result.RequeueAfter != 0 {
 		t.Fatalf("finish model-local credential drain: result=%#v err=%v", result, err)
 	}
-	if got := getModel(t, r, model); readyReason(got) != reasonProviderNotReady || !strings.Contains(readyMessage(got), "team/openai-key") {
+	if got := getModel(t, r, model); readyReason(got) != reasonProviderCredentialNotReady || !strings.Contains(readyMessage(got), "team/openai-key") {
 		t.Fatalf("status = %q %q, want the missing model-local Secret after cleanup", readyReason(got), readyMessage(got))
 	}
 	for _, name := range []string{modelCopy, sharedCopy} {
@@ -574,8 +574,8 @@ func TestForeignProviderCAIsCheckedInTheModelGatewayNamespace(t *testing.T) {
 	ruleName := attachmentDestinationRuleName(gatewayB, "shared", "openai")
 
 	_, _ = r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(model)})
-	if got := getModel(t, r, model); got.Status.Phase != modelPhaseFailed || readyReason(got) != reasonProviderNotReady {
-		t.Fatalf("model without a CA in its Gateway namespace = %q/%q %q, want ProviderNotReady", got.Status.Phase, readyReason(got), readyMessage(got))
+	if got := getModel(t, r, model); got.Status.Phase != modelPhaseFailed || readyReason(got) != reasonProviderCredentialNotReady {
+		t.Fatalf("model without a CA in its Gateway namespace = %q/%q %q, want ProviderCredentialNotReady", got.Status.Phase, readyReason(got), readyMessage(got))
 	}
 	if _, err := getUnstructured(r, destinationRuleGVK, gatewayB.Namespace, ruleName); !apierrors.IsNotFound(err) {
 		t.Fatalf("DestinationRule without its CA: %v", err)
