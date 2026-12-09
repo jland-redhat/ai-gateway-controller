@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/yaml"
 
+	"github.com/opendatahub-io/ai-gateway-controller/api/inference/v1alpha1"
 	"github.com/opendatahub-io/ai-gateway-controller/pkg/resolver"
 )
 
@@ -101,5 +102,39 @@ func TestSoleInheritingModelReportsUnreadyProviderCredential(t *testing.T) {
 	credential = apiMeta.FindStatusCondition(got.Status.Conditions, conditionProviderCredential)
 	if credential == nil || credential.Status != metav1.ConditionTrue {
 		t.Fatalf("ProviderCredentialResolved = %#v, want True after the provider Secret was created", credential)
+	}
+}
+
+// TestReadyProviderGainsCredentialConditionOnUpgrade covers a provider that
+// was reported Ready before this controller version and carries no
+// CredentialResolved condition: an unchanged phase and generation must not
+// suppress the patch that first records the condition.
+func TestReadyProviderGainsCredentialConditionOnUpgrade(t *testing.T) {
+	provider := &v1alpha1.ExternalProvider{
+		ObjectMeta: metav1.ObjectMeta{Name: "provider", Namespace: "tenant-a", UID: "provider-uid",
+			Generation: 1},
+		Spec: v1alpha1.ExternalProviderSpec{
+			Provider: "openai", Endpoint: "api.example.com",
+			Auth: v1alpha1.AuthConfig{Type: "apikey", SecretRef: v1alpha1.NameReference{Name: "credentials"}},
+		},
+		Status: v1alpha1.ExternalProviderStatus{Phase: resolver.PhaseReady},
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: "tenant-a"}, Data: map[string][]byte{"api-key": []byte("sk-valid")}}
+	ait := controllerAITenant("tenant", "models-as-a-service", "tenant-a", "gateway", "tenant-a")
+	mtc := controllerMaasTenantConfig("tenant-a", "tenant", "models-as-a-service", "praxis")
+	r := controllerTestClient(t, provider, secret, ait, mtc)
+	r.Namespace, r.GatewayName, r.GatewayNamespace, r.Network = "tenant-a", "gateway", "tenant-a", "external-model"
+	for i := 0; i < 2; i++ {
+		if _, err := r.ReconcileProvider(context.Background(), reconcile.Request{NamespacedName: client.ObjectKey{Namespace: "tenant-a", Name: "provider"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got v1alpha1.ExternalProvider
+	if err := r.Get(context.Background(), client.ObjectKey{Namespace: "tenant-a", Name: "provider"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	credential := apiMeta.FindStatusCondition(got.Status.Conditions, conditionCredentialResolved)
+	if credential == nil || credential.Status != metav1.ConditionTrue {
+		t.Fatalf("CredentialResolved = %#v, want True recorded on an already-Ready provider", credential)
 	}
 }

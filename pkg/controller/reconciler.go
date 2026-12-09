@@ -2856,23 +2856,34 @@ func (v credentialVerdict) apply(p *v1alpha1.ExternalProvider) {
 // Secret creation reads as a recoverable wait rather than a broken provider.
 // Any other failure reports as Failed with its rejection reason.
 func (r *Reconciler) reportProviderValidationFailure(ctx context.Context, p *v1alpha1.ExternalProvider, validationErr error, verdict credentialVerdict) error {
+	old := p.DeepCopy()
 	verdict.apply(p)
 	if cred, ok := asCredentialFailure(validationErr); ok {
-		return r.updateProviderStatus(ctx, p, providerPhaseCredentialMissing, cred.reason, cred.message)
+		return r.patchProviderStatus(ctx, p, old, providerPhaseCredentialMissing, cred.reason, cred.message)
 	}
-	return r.updateProviderStatus(ctx, p, providerPhaseFailed, rejectionReason(validationErr), validationErr.Error())
+	return r.patchProviderStatus(ctx, p, old, providerPhaseFailed, rejectionReason(validationErr), validationErr.Error())
 }
 
 // updateProviderStatusWithCredential records the credential verdict's
 // CredentialResolved condition at write time, then persists the phase, so
 // every exit carries a condition matching this pass's validation.
 func (r *Reconciler) updateProviderStatusWithCredential(ctx context.Context, p *v1alpha1.ExternalProvider, phase, reason, message string, verdict credentialVerdict) error {
+	// Snapshot before the verdict mutates the conditions, so a provider
+	// whose phase and Ready condition are unchanged still patches in a
+	// newly recorded or refreshed CredentialResolved condition.
+	old := p.DeepCopy()
 	verdict.apply(p)
-	return r.updateProviderStatus(ctx, p, phase, reason, message)
+	return r.patchProviderStatus(ctx, p, old, phase, reason, message)
 }
 
 func (r *Reconciler) updateProviderStatus(ctx context.Context, p *v1alpha1.ExternalProvider, phase, reason, message string) error {
-	old := p.DeepCopy()
+	return r.patchProviderStatus(ctx, p, p.DeepCopy(), phase, reason, message)
+}
+
+// patchProviderStatus persists phase and Ready condition (plus anything the
+// caller changed on p before its old snapshot), skipping only a write that
+// would not change the stored status.
+func (r *Reconciler) patchProviderStatus(ctx context.Context, p *v1alpha1.ExternalProvider, old *v1alpha1.ExternalProvider, phase, reason, message string) error {
 	p.Status.ObservedGeneration = p.Generation
 	p.Status.Phase = phase
 	setCondition(&p.Status.Conditions, conditionReady, boolStatus(phase == resolver.PhaseReady), reason, message)
