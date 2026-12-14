@@ -21,7 +21,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -487,14 +486,12 @@ func ppePolicyDocument(maasAPIURL, tenantID string) string {
 	b.WriteString("          id: userId\n")
 	b.WriteString("          teams: groups\n")
 	b.WriteString("\n")
-	// PPE v0.8.0 (praxis-proxy/policy#405) ships the ratelimit.llm_input hook,
-	// but the praxis policy filter does not expose it to extproc hosts until
-	// praxis-proxy/praxis#1729 merges and a praxis release carries PPE 0.8.0
-	// (tags pin ppe 0.6.0). Rendering it onto an older engine fails config
-	// load for the whole tenant, so it is opt-in via PPE_RENDER_MODEL_LIMITS.
-	if os.Getenv("PPE_RENDER_MODEL_LIMITS") != "" {
-		renderPPEModelLimits(&b)
-	}
+	// Per-model request limits keyed on the model header the BBR chain
+	// promotes before the policy filter runs. Upstream confirmed
+	// (praxis-proxy/policy#352) that ratelimit/limitador bindings can read
+	// request headers, so this works on PPE 0.6.0 — no header matching on
+	// http: routes, no ratelimit.llm_input dependency (praxis#1729).
+	renderPPEModelLimits(&b)
 	b.WriteString("  - name: per-subscription-limits\n")
 	b.WriteString("    kind: ratelimit/limitador\n")
 	b.WriteString("    hooks: [ratelimit.post_identity]\n")
@@ -519,6 +516,7 @@ func ppePolicyDocument(maasAPIURL, tenantID string) string {
 	b.WriteString("  authentication:\n")
 	b.WriteString("    - maas-api-keys\n")
 	b.WriteString("  rate_limits:\n")
+	b.WriteString("    - model-limits\n")
 	b.WriteString("    - per-subscription-limits\n")
 	b.WriteString("\n")
 	b.WriteString("routes:\n")
@@ -535,34 +533,25 @@ func ppePolicyDocument(maasAPIURL, tenantID string) string {
 	b.WriteString("    authorization:\n")
 	b.WriteString("      pre_invocation:\n")
 	b.WriteString("        - \"require(authenticated)\"\n")
-	// LLM routes carry the model-keyed limiter when enabled (see
-	// renderPPEModelLimits). ratelimit.llm_input is only valid on llm:
-	// routes or under global (upstream rate-limiting guide).
-	if os.Getenv("PPE_RENDER_MODEL_LIMITS") != "" {
-		b.WriteString("  - llm: \"*\"\n")
-		b.WriteString("    rate_limits: [model-limits]\n")
-		b.WriteString("    authorization:\n")
-		b.WriteString("      pre_invocation:\n")
-		b.WriteString("        - \"require(authenticated)\"\n")
-	}
+	// The model-keyed limiter binds the model header at the post-identity
+	// hook (pre-identity bindings cannot use headers as counter keys).
 	return b.String()
 }
 
-// renderPPEModelLimits writes the model-keyed ratelimit.llm_input plugin.
-// PPE v0.8.0 (praxis-proxy/policy#405) exposes llm.model.id at the
-// ratelimit.llm_input hook, so per-model request-rate counters no longer
-// need header matching on http: routes (ADR MAJOR GAP 2's documented
-// fallback). Opt-in: see the PPE_RENDER_MODEL_LIMITS note in
-// ppePolicyDocument.
+// renderPPEModelLimits writes the model-keyed request limiter. It binds
+// X-Gateway-Model-Name — promoted by the BBR chain before the policy filter
+// runs — as a counter key, so each (subject, model) pair gets its own
+// counter: the PPE equivalent of the Kuadrant TRLP header-match keying
+// (ADR MAJOR GAP 2's fallback, confirmed workable by praxis-proxy/policy#352).
 func renderPPEModelLimits(b *strings.Builder) {
 	b.WriteString("  - name: model-limits\n")
 	b.WriteString("    kind: ratelimit/limitador\n")
-	b.WriteString("    hooks: [ratelimit.llm_input]\n")
-	b.WriteString("    capabilities: [read_subject]\n")
+	b.WriteString("    hooks: [ratelimit.post_identity]\n")
+	b.WriteString("    capabilities: [read_subject, read_headers]\n")
 	b.WriteString("    config:\n")
 	b.WriteString("      namespace: maas-model\n")
 	b.WriteString("      bindings:\n")
-	b.WriteString("        model: llm.model.id\n")
+	b.WriteString("        model: http.request_headers.x-gateway-model-name\n")
 	b.WriteString("        subject_id: subject.id\n")
 	b.WriteString("      limits:\n")
 	b.WriteString("        - max: 4\n")
