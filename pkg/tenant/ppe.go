@@ -53,10 +53,10 @@ import (
 //
 // Image requirements (the stock odh-praxis-extproc FIPS image will NOT work):
 // the policy filter needs the `policy-engine` cargo feature (excluded from
-// FIPS builds), praxis 0.8.0 / praxis-ai v0.11.0 or newer with praxis-policy
-// v0.8.0 (`rate_limits`, the maas-api http directory, and the
-// ratelimit.llm_input hook), `policy-experimental-ratelimit` for
-// ratelimit/limitador, and `panic = "unwind"` in the release profile
+// FIPS builds — the fork's `make ppe-image` target builds it), praxis-ai
+// v0.15.0 with its praxis pin carrying PPE 0.8.0 (`rate_limits`, the
+// maas-api http directory, header bindings), `policy-experimental-ratelimit`
+// for ratelimit/limitador, and `panic = "unwind"` in the release profile
 // (PPE refuses to load Limitador under panic=abort). See the
 // early-praxis-policy-engine-ppe branch of praxis-extproc.
 
