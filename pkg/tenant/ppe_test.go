@@ -82,12 +82,13 @@ func TestConfigureExtProcPolicyEngine(t *testing.T) {
 			t.Errorf("policy document missing %q", want)
 		}
 	}
-	// Per-model keying via the model header the BBR chain promotes
-	// (praxis-proxy/policy#352: header bindings in ratelimit/limitador).
+	// Per-model keying at the llm_input hook on llm: routes (PPE 0.9).
 	for _, want := range []string{
-		"model: http.request_headers.x-gateway-model-name",
-		"hooks: [ratelimit.post_identity]",
+		"model: llm.model.id",
+		"hooks: [ratelimit.llm_input]",
 		"variables: [subject_id, model]",
+		"- llm: \"*\"",
+		"rate_limits: [model-limits]",
 	} {
 		if !strings.Contains(policy, want) {
 			t.Errorf("model-limits policy missing %q", want)
